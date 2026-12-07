@@ -3827,6 +3827,7 @@ jobs:
           pluginManagement {
               repositories {
                   google()
+                  maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
                   mavenCentral()
                   gradlePluginPortal()
               }
@@ -3835,6 +3836,7 @@ jobs:
               repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
               repositories {
                   google()
+                  maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
                   mavenCentral()
               }
           }
@@ -4119,7 +4121,13 @@ jobs:
           CCEOF
       - name: Build debug APK
         working-directory: _proj
-        run: gradle assembleDebug --no-daemon
+        run: |
+          for i in 1 2 3; do
+            gradle assembleDebug --no-daemon && exit 0
+            echo "Build attempt $i failed, waiting before retry..."
+            sleep $((i * 45))
+          done
+          exit 1
       - uses: actions/upload-artifact@v4
         with:
           name: ClipCutter-APK
