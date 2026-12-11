@@ -1,0 +1,546 @@
+name: Build Baaz Compressor APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Create project files
+        run: |
+          cat > settings.gradle.kts <<'EOF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "BaazCompressor"
+          include(":app")
+          EOF_FILE
+          cat > build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.7.2" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
+          }
+          EOF_FILE
+          cat > gradle.properties <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx3g
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF_FILE
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+
+          android {
+              namespace = "com.sandhu.compressor"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.sandhu.compressor"
+                  minSdk = 29
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildFeatures { compose = true }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              packaging { jniLibs { useLegacyPackaging = true } }
+          }
+
+          dependencies {
+              // FFmpeg with x265 (GPL build). Verify this coordinate/version on Maven Central if sync fails.
+              implementation("dev.ffmpegkit-maintained:ffmpeg-kit-full-gpl:6.0.3")
+              implementation("com.arthenica:smart-exception-java:0.2.1")
+
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.activity:activity-compose:1.9.3")
+              implementation(platform("androidx.compose:compose-bom:2024.10.01"))
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.compose.ui:ui")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+          }
+          EOF_FILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+
+              <application
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar"
+                  android:extractNativeLibs="true">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".CompressService"
+                      android:exported="false"
+                      android:foregroundServiceType="dataSync" />
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'EOF_FILE'
+          <resources>
+              <string name="app_name">Baaz Compressor</string>
+          </resources>
+          EOF_FILE
+          mkdir -p app/src/main/java/com/sandhu/compressor
+          cat > app/src/main/java/com/sandhu/compressor/State.kt <<'EOF_FILE'
+          package com.sandhu.compressor
+
+          import android.content.Context
+          import android.net.Uri
+          import android.provider.OpenableColumns
+          import kotlinx.coroutines.flow.MutableStateFlow
+          import kotlinx.coroutines.flow.update
+
+          enum class Status { WAITING, RUNNING, DONE, FAILED }
+
+          data class Job(
+              val uri: Uri,
+              val name: String,
+              val inSize: Long,
+              val status: Status = Status.WAITING,
+              val progress: Int = 0,
+              val outSize: Long = 0,
+              val note: String = ""
+          )
+
+          data class Options(
+              val level: Int = 1,        // 0 Light, 1 Balanced, 2 Max
+              val maxHeight: Int = 720,  // 0 = keep original
+              val cap30: Boolean = true,
+              val slower: Boolean = false
+          )
+
+          object CompressState {
+              val jobs = MutableStateFlow<List<Job>>(emptyList())
+              val running = MutableStateFlow(false)
+
+              fun update(i: Int, f: (Job) -> Job) = jobs.update { l ->
+                  l.mapIndexed { idx, j -> if (idx == i) f(j) else j }
+              }
+
+              fun makeJob(ctx: Context, uri: Uri): Job {
+                  var name = "video"; var size = 0L
+                  ctx.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                      if (c.moveToFirst()) {
+                          val n = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                          val s = c.getColumnIndex(OpenableColumns.SIZE)
+                          if (n >= 0) name = c.getString(n)
+                          if (s >= 0) size = c.getLong(s)
+                      }
+                  }
+                  return Job(uri, name, size)
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/sandhu/compressor
+          cat > app/src/main/java/com/sandhu/compressor/Compressor.kt <<'EOF_FILE'
+          package com.sandhu.compressor
+
+          object Compressor {
+              // Lower CRF = better quality, bigger file. x265 CRF 28 is roughly equal to x264 CRF 23.
+              fun crf(level: Int) = when (level) { 0 -> 24; 1 -> 28; else -> 32 }
+
+              fun args(input: String, output: String, o: Options, srcFps: Double): Array<String> {
+                  val a = mutableListOf("-y", "-i", input, "-map", "0:v:0", "-map", "0:a?")
+                  if (o.maxHeight > 0) {
+                      // never upscale: min(ih, target)
+                      a += listOf("-vf", "scale=-2:min(ih\\,${o.maxHeight})")
+                  }
+                  if (o.cap30 && srcFps > 30.5) a += listOf("-r", "30")
+                  a += listOf(
+                      "-c:v", "libx265",
+                      "-preset", if (o.slower) "medium" else "faster",
+                      "-crf", crf(o.level).toString(),
+                      "-tag:v", "hvc1",
+                      "-pix_fmt", "yuv420p",
+                      "-x265-params", "log-level=error",
+                      "-c:a", "aac", "-b:a", "96k",
+                      "-movflags", "+faststart",
+                      output
+                  )
+                  return a.toTypedArray()
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/sandhu/compressor
+          cat > app/src/main/java/com/sandhu/compressor/Crash.kt <<'EOF_FILE'
+          package com.sandhu.compressor
+
+          import android.content.Context
+          import android.util.Log
+          import java.io.File
+
+          object Crash {
+              fun file(ctx: Context) = File(ctx.filesDir, "crash.txt")
+
+              fun save(ctx: Context, t: Throwable) {
+                  runCatching { file(ctx).appendText(Log.getStackTraceString(t).take(3000) + "\n----\n") }
+              }
+
+              fun install(ctx: Context) {
+                  val app = ctx.applicationContext
+                  val old = Thread.getDefaultUncaughtExceptionHandler()
+                  Thread.setDefaultUncaughtExceptionHandler { th, e ->
+                      save(app, e)
+                      old?.uncaughtException(th, e)
+                  }
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/sandhu/compressor
+          cat > app/src/main/java/com/sandhu/compressor/CompressService.kt <<'EOF_FILE'
+          package com.sandhu.compressor
+
+          import android.app.*
+          import android.content.ContentValues
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.IBinder
+          import android.os.ParcelFileDescriptor
+          import android.provider.MediaStore
+          import androidx.core.app.NotificationCompat
+          import com.arthenica.ffmpegkit.*
+          import kotlinx.coroutines.*
+          import java.io.File
+
+          class CompressService : Service() {
+              companion object { const val ACTION_STOP = "stop"; const val CH = "compress" }
+
+              private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+              @Volatile private var cancelled = false
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  Crash.install(this)
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel(CH, "Compression", NotificationManager.IMPORTANCE_LOW))
+                  // Always call startForeground first (Android requires it after startForegroundService)
+                  try {
+                      startForeground(1, notif("Starting...", 0), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                  } catch (t: Throwable) { Crash.save(this, t) }
+
+                  if (intent?.action == ACTION_STOP) {
+                      cancelled = true
+                      runCatching { FFmpegKit.cancel() }
+                      if (!CompressState.running.value) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
+                      return START_NOT_STICKY
+                  }
+                  if (CompressState.running.value) return START_NOT_STICKY
+
+                  val o = Options(
+                      intent?.getIntExtra("level", 1) ?: 1,
+                      intent?.getIntExtra("height", 720) ?: 720,
+                      intent?.getBooleanExtra("cap30", true) ?: true,
+                      intent?.getBooleanExtra("slower", false) ?: false
+                  )
+                  CompressState.running.value = true
+                  cancelled = false
+                  scope.launch {
+                      try {
+                          val total = CompressState.jobs.value.size
+                          for (i in 0 until total) {
+                              if (cancelled) break
+                              if (CompressState.jobs.value[i].status != Status.WAITING) continue
+                              try {
+                                  process(i, o)
+                              } catch (t: Throwable) {
+                                  Crash.save(this@CompressService, t)
+                                  CompressState.update(i) {
+                                      it.copy(status = Status.FAILED, note = "Error: ${t.javaClass.simpleName}: ${t.message}".take(300))
+                                  }
+                              }
+                          }
+                      } finally {
+                          CompressState.running.value = false
+                          stopForeground(STOP_FOREGROUND_REMOVE)
+                          stopSelf()
+                      }
+                  }
+                  return START_NOT_STICKY
+              }
+
+              private suspend fun process(i: Int, o: Options) {
+                  val job = CompressState.jobs.value[i]
+                  CompressState.update(i) { it.copy(status = Status.RUNNING, progress = 0) }
+                  var pfd: ParcelFileDescriptor? = null
+                  var temp: File? = null
+                  try {
+                      // Seekable file descriptor path (fixes "moov atom not found"); falls back to a cache copy
+                      val input = try {
+                          pfd = contentResolver.openFileDescriptor(job.uri, "r")
+                          "/proc/self/fd/${pfd!!.fd}"
+                      } catch (t: Throwable) {
+                          val f = File(cacheDir, "in_${System.currentTimeMillis()}")
+                          temp = f
+                          contentResolver.openInputStream(job.uri)!!.use { src -> f.outputStream().use { src.copyTo(it) } }
+                          f.path
+                      }
+                      encode(i, o, job, input)
+                  } finally {
+                      runCatching { pfd?.close() }
+                      temp?.delete()
+                  }
+              }
+
+              private suspend fun encode(i: Int, o: Options, job: Job, input: String) {
+                  val info = FFprobeKit.getMediaInformation(input).mediaInformation
+                  val durMs = (info?.duration?.toDoubleOrNull() ?: 0.0) * 1000
+                  val fps = info?.streams?.firstOrNull { it.type == "video" }?.averageFrameRate?.let {
+                      val p = it.split("/")
+                      if (p.size == 2) (p[0].toDoubleOrNull() ?: 0.0) / (p[1].toDoubleOrNull() ?: 1.0) else it.toDoubleOrNull() ?: 0.0
+                  } ?: 0.0
+
+                  val out = File(cacheDir, "out_${System.currentTimeMillis()}.mp4")
+                  val done = CompletableDeferred<Session>()
+                  var last = -1
+                  FFmpegKit.executeWithArgumentsAsync(
+                      Compressor.args(input, out.path, o, fps),
+                      { done.complete(it) },
+                      LogCallback { },
+                      StatisticsCallback { s ->
+                          if (durMs > 0) {
+                              val p = (s.time.toDouble() / durMs * 100).toInt().coerceIn(0, 99)
+                              if (p != last) {
+                                  last = p
+                                  CompressState.update(i) { it.copy(progress = p) }
+                                  getSystemService(NotificationManager::class.java)
+                                      .notify(1, notif("${i + 1}/${CompressState.jobs.value.size}: ${job.name}", p))
+                              }
+                          }
+                      }
+                  )
+                  val session = done.await()
+                  when {
+                      cancelled -> { out.delete(); CompressState.update(i) { it.copy(status = Status.FAILED, note = "Cancelled") } }
+                      !ReturnCode.isSuccess(session.returnCode) -> {
+                          out.delete()
+                          val tail = (session.output ?: "").trim().takeLast(250)
+                          CompressState.update(i) { it.copy(status = Status.FAILED, note = "Encode failed: $tail") }
+                      }
+                      out.length() >= job.inSize && job.inSize > 0 -> {
+                          val sz = out.length(); out.delete()
+                          CompressState.update(i) { it.copy(status = Status.DONE, progress = 100, outSize = sz, note = "No savings - original kept") }
+                      }
+                      else -> {
+                          val base = job.name.substringBeforeLast('.')
+                          val v = ContentValues().apply {
+                              put(MediaStore.Video.Media.DISPLAY_NAME, base + "_small.mp4")
+                              put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                              put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/BaazCompressor")
+                          }
+                          val dest = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v)
+                              ?: throw IllegalStateException("Cannot create output file")
+                          contentResolver.openOutputStream(dest)?.use { os -> out.inputStream().use { it.copyTo(os) } }
+                          val sz = out.length(); out.delete()
+                          CompressState.update(i) { it.copy(status = Status.DONE, progress = 100, outSize = sz, note = "Saved in Movies/BaazCompressor") }
+                      }
+                  }
+              }
+
+              private fun notif(text: String, p: Int) = NotificationCompat.Builder(this, CH)
+                  .setSmallIcon(android.R.drawable.stat_sys_download)
+                  .setContentTitle("Compressing videos")
+                  .setContentText(text)
+                  .setProgress(100, p, false)
+                  .setOngoing(true)
+                  .build()
+
+              override fun onDestroy() { scope.cancel(); super.onDestroy() }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/sandhu/compressor
+          cat > app/src/main/java/com/sandhu/compressor/MainActivity.kt <<'EOF_FILE'
+          package com.sandhu.compressor
+
+          import android.Manifest
+          import android.content.Intent
+          import android.os.Build
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.compose.setContent
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.unit.dp
+          import androidx.core.content.ContextCompat
+          import androidx.compose.ui.platform.LocalClipboardManager
+          import androidx.compose.ui.text.AnnotatedString
+          import com.arthenica.ffmpegkit.FFmpegKit
+          import com.arthenica.ffmpegkit.FFmpegKitConfig
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.withContext
+
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  Crash.install(this)
+                  setContent { MaterialTheme { Screen() } }
+              }
+          }
+
+          private fun mb(b: Long) = "%.1f MB".format(b / 1048576.0)
+
+          @OptIn(ExperimentalMaterial3Api::class)
+          @Composable
+          fun Screen() {
+              val ctx = LocalContext.current
+              val jobs by CompressState.jobs.collectAsState()
+              val running by CompressState.running.collectAsState()
+              var level by remember { mutableIntStateOf(1) }
+              var height by remember { mutableIntStateOf(720) }
+              var cap30 by remember { mutableStateOf(true) }
+              var slower by remember { mutableStateOf(false) }
+              val clip = LocalClipboardManager.current
+              var crash by remember { mutableStateOf(runCatching { Crash.file(ctx).readText() }.getOrDefault("")) }
+              var engine by remember { mutableStateOf("Checking FFmpeg...") }
+              LaunchedEffect(Unit) {
+                  engine = withContext(Dispatchers.IO) {
+                      try {
+                          val v = FFmpegKitConfig.getFFmpegVersion()
+                          val enc = FFmpegKit.execute("-hide_banner -encoders").output ?: ""
+                          "FFmpeg $v | x265: " + (if (enc.contains("libx265")) "OK" else "MISSING")
+                      } catch (t: Throwable) {
+                          Crash.save(ctx, t)
+                          "FFmpeg ERROR: ${t.javaClass.simpleName}: ${t.message}"
+                      }
+                  }
+              }
+
+              val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+                  val add = uris.map { u ->
+                      runCatching { ctx.contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+                      CompressState.makeJob(ctx, u)
+                  }
+                  CompressState.jobs.value = CompressState.jobs.value + add
+              }
+              val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+              LaunchedEffect(Unit) {
+                  if (Build.VERSION.SDK_INT >= 33) notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
+              }
+
+              Column(Modifier.fillMaxSize().systemBarsPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                  Text("Baaz Compressor", style = MaterialTheme.typography.headlineSmall)
+                  Text(engine, style = MaterialTheme.typography.bodySmall)
+                  if (crash.isNotBlank()) {
+                      Card(Modifier.fillMaxWidth()) {
+                          Column(Modifier.padding(10.dp)) {
+                              Text("Error log (send me this):", style = MaterialTheme.typography.labelMedium)
+                              Text(crash.take(500), style = MaterialTheme.typography.bodySmall)
+                              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                  TextButton(onClick = { clip.setText(AnnotatedString(crash)) }) { Text("Copy") }
+                                  TextButton(onClick = { Crash.file(ctx).delete(); crash = "" }) { Text("Clear") }
+                              }
+                          }
+                      }
+                  }
+                  Button(onClick = { picker.launch(arrayOf("video/*")) }, enabled = !running, modifier = Modifier.fillMaxWidth()) {
+                      Text("Select videos")
+                  }
+
+                  Text("Compression")
+                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      listOf("Light", "Balanced", "Max").forEachIndexed { i, n ->
+                          FilterChip(selected = level == i, onClick = { level = i }, label = { Text(n) }, enabled = !running)
+                      }
+                  }
+                  Text("Resolution")
+                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      listOf("Original" to 0, "1080p" to 1080, "720p" to 720, "480p" to 480).forEach { (n, h) ->
+                          FilterChip(selected = height == h, onClick = { height = h }, label = { Text(n) }, enabled = !running)
+                      }
+                  }
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      Text("Limit to 30 fps", Modifier.weight(1f)); Switch(cap30, { cap30 = it }, enabled = !running)
+                  }
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      Text("Smaller file (slower)", Modifier.weight(1f)); Switch(slower, { slower = it }, enabled = !running)
+                  }
+
+                  LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                      items(jobs) { j ->
+                          Card(Modifier.fillMaxWidth()) {
+                              Column(Modifier.padding(12.dp)) {
+                                  Text(j.name, maxLines = 1)
+                                  Text(
+                                      when (j.status) {
+                                          Status.WAITING -> "Waiting - ${mb(j.inSize)}"
+                                          Status.RUNNING -> "${j.progress}% - ${mb(j.inSize)}"
+                                          Status.DONE -> "${mb(j.inSize)} -> ${mb(j.outSize)}  ${j.note}"
+                                          Status.FAILED -> j.note
+                                      },
+                                      style = MaterialTheme.typography.bodySmall
+                                  )
+                                  if (j.status == Status.RUNNING) {
+                                      LinearProgressIndicator(progress = { j.progress / 100f }, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
+                                  }
+                              }
+                          }
+                      }
+                  }
+
+                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      if (!running) {
+                          Button(
+                              onClick = {
+                                  val i = Intent(ctx, CompressService::class.java)
+                                      .putExtra("level", level).putExtra("height", height)
+                                      .putExtra("cap30", cap30).putExtra("slower", slower)
+                                  ContextCompat.startForegroundService(ctx, i)
+                              },
+                              enabled = jobs.any { it.status == Status.WAITING },
+                              modifier = Modifier.weight(1f)
+                          ) { Text("Start") }
+                          OutlinedButton(onClick = { CompressState.jobs.value = emptyList() }, enabled = jobs.isNotEmpty()) { Text("Clear") }
+                      } else {
+                          Button(
+                              onClick = { ctx.startService(Intent(ctx, CompressService::class.java).setAction(CompressService.ACTION_STOP)) },
+                              modifier = Modifier.weight(1f)
+                          ) { Text("Stop") }
+                      }
+                  }
+              }
+          }
+          EOF_FILE
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BaazCompressor-debug
+          path: app/build/outputs/apk/debug/*.apk
