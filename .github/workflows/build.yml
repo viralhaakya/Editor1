@@ -1,0 +1,606 @@
+name: Build Baaz Audio Extractor
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Accept Android licenses (SDK is preinstalled on the runner)
+        run: |
+          mkdir -p "$ANDROID_HOME/licenses"
+          echo -e "\n24333f8a63b6825ea9c5514f83c2829b004d1fee" > "$ANDROID_HOME/licenses/android-sdk-license"
+          echo -e "\n84831b9409646a918e30573bab4c9c91346d8abd" > "$ANDROID_HOME/licenses/android-sdk-preview-license"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/sandhu/audioextractor
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral(); maven { url 'https://jitpack.io' } }
+          }
+          rootProject.name = 'BaazAudioExtractor'
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=false
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.sandhu.audioextractor'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.sandhu.audioextractor'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          dependencies {
+              implementation 'com.github.naman14:TAndroidLame:1.1'
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <application
+                  android:label="Baaz Audio Extractor"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/sandhu/audioextractor/MainActivity.java <<'EOF'
+          package com.sandhu.audioextractor;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
+          import android.media.MediaCodec;
+          import android.media.MediaExtractor;
+          import android.media.MediaFormat;
+          import android.media.MediaMuxer;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.PowerManager;
+          import android.provider.OpenableColumns;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ProgressBar;
+          import android.widget.TextView;
+
+          import com.naman14.androidlame.AndroidLame;
+          import com.naman14.androidlame.LameBuilder;
+
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.io.RandomAccessFile;
+          import java.nio.ByteBuffer;
+          import java.nio.ByteOrder;
+          import java.nio.ShortBuffer;
+
+          public class MainActivity extends Activity {
+              static final int REQ_PICK = 1, REQ_SAVE = 2;
+              // modes: 0 = copy AAC into .m4a, 1 = raw .mp3, 2 = copy Opus into .ogg, 3 = decode to lossless .wav
+              static class Probe {
+                  int track, mode, kbps;
+                  boolean mono;
+                  MediaFormat fmt;
+                  String mime, ext, outMime;
+                  long durUs;
+              }
+
+              Handler ui = new Handler(Looper.getMainLooper());
+              TextView status, percent;
+              ProgressBar bar;
+              Button pickBtn;
+              Uri inUri;
+              String baseName = "audio";
+              Probe probe;
+              boolean busy = false;
+              boolean toMp3 = true;
+              int quality = 2; // 0 best 320k, 1 balanced 128k, 2 high compression, 3 original
+              static final String[] Q = {"Quality: Best MP3 (320 kbps)", "Quality: Balanced MP3 (128 kbps)",
+                      "Quality: High compression (about 1/8 size)", "Quality: Original, no re-encoding"};
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setGravity(Gravity.CENTER);
+                  root.setPadding(48, 48, 48, 48);
+                  GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                          new int[]{Color.parseColor("#1b1464"), Color.parseColor("#7b2ff7")});
+                  root.setBackground(bg);
+
+                  TextView title = new TextView(this);
+                  title.setText("Baaz Audio Extractor");
+                  title.setTextColor(Color.WHITE);
+                  title.setTextSize(26);
+                  title.setGravity(Gravity.CENTER);
+                  root.addView(title);
+
+                  TextView sub = new TextView(this);
+                  sub.setText("Works for hours-long videos. Tap the quality button to choose the size.");
+                  sub.setTextColor(Color.parseColor("#ddd6ff"));
+                  sub.setGravity(Gravity.CENTER);
+                  sub.setPadding(0, 16, 0, 48);
+                  root.addView(sub);
+
+                  pickBtn = new Button(this);
+                  pickBtn.setText("Select video");
+                  pickBtn.setAllCaps(false);
+                  GradientDrawable pill = new GradientDrawable();
+                  pill.setColor(Color.WHITE);
+                  pill.setCornerRadius(100);
+                  pickBtn.setBackground(pill);
+                  pickBtn.setTextColor(Color.parseColor("#1b1464"));
+                  pickBtn.setOnClickListener(v -> pickVideo());
+                  root.addView(pickBtn, new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, 150));
+
+                  final Button modeBtn = new Button(this);
+                  modeBtn.setAllCaps(false);
+                  modeBtn.setText(Q[quality] + " - tap to change");
+                  GradientDrawable pill2 = new GradientDrawable();
+                  pill2.setColor(Color.parseColor("#33ffffff"));
+                  pill2.setCornerRadius(100);
+                  modeBtn.setBackground(pill2);
+                  modeBtn.setTextColor(Color.WHITE);
+                  modeBtn.setOnClickListener(v -> {
+                      if (busy) return;
+                      quality = (quality + 1) % 4;
+                      toMp3 = quality != 3;
+                      modeBtn.setText(Q[quality] + " - tap to change");
+                  });
+                  LinearLayout.LayoutParams mp = new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, 130);
+                  mp.topMargin = 24;
+                  root.addView(modeBtn, mp);
+
+                  bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+                  bar.setMax(1000);
+                  bar.setVisibility(View.INVISIBLE);
+                  LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                  bp.topMargin = 48;
+                  root.addView(bar, bp);
+
+                  percent = new TextView(this);
+                  percent.setTextColor(Color.WHITE);
+                  percent.setTextSize(18);
+                  percent.setGravity(Gravity.CENTER);
+                  root.addView(percent);
+
+                  status = new TextView(this);
+                  status.setTextColor(Color.WHITE);
+                  status.setGravity(Gravity.CENTER);
+                  status.setPadding(0, 24, 0, 0);
+                  root.addView(status);
+
+                  setContentView(root);
+              }
+
+              void pickVideo() {
+                  if (busy) return;
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType("*/*");
+                  i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"video/*", "audio/*"});
+                  startActivityForResult(i, REQ_PICK);
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  super.onActivityResult(req, res, data);
+                  if (res != RESULT_OK || data == null || data.getData() == null) return;
+                  if (req == REQ_PICK) {
+                      inUri = data.getData();
+                      baseName = nameOf(inUri);
+                      setStatus("Reading video...");
+                      new Thread(() -> {
+                          try {
+                              Probe p = doProbe(inUri);
+                              probe = p;
+                              ui.post(() -> {
+                                  setStatus("Audio found: " + p.mime + "  " + fmtTime(p.durUs)
+                                          + (p.mode == 3 ? "\nThis codec is saved as lossless WAV (large file)." : p.mode == 4 ? "\nConverted to MP3, " + p.kbps + " kbps" + (p.mono ? " mono" : "") + ".\nEstimated size: about " + (p.kbps * 125L * (p.durUs / 1000000) / 1048576) + " MB." : "\nCopied as-is, no quality loss.")
+                                          + "\nNow choose where to save.");
+                                  Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                                  i.setType(p.outMime);
+                                  i.putExtra(Intent.EXTRA_TITLE, baseName + "." + p.ext);
+                                  startActivityForResult(i, REQ_SAVE);
+                              });
+                          } catch (Throwable t) {
+                              fail(t);
+                          }
+                      }).start();
+                  } else if (req == REQ_SAVE) {
+                      final Uri out = data.getData();
+                      startExtract(out);
+                  }
+              }
+
+              String nameOf(Uri u) {
+                  String n = "audio";
+                  try (Cursor c = getContentResolver().query(u, null, null, null, null)) {
+                      if (c != null && c.moveToFirst()) {
+                          int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                          if (idx >= 0) n = c.getString(idx);
+                      }
+                  } catch (Throwable ignored) {
+                  }
+                  int dot = n.lastIndexOf('.');
+                  if (dot > 0) n = n.substring(0, dot);
+                  return n;
+              }
+
+              Probe doProbe(Uri u) throws Exception {
+                  MediaExtractor ex = new MediaExtractor();
+                  try {
+                      ex.setDataSource(this, u, null);
+                      long maxDur = 0;
+                      Probe found = null;
+                      for (int i = 0; i < ex.getTrackCount(); i++) {
+                          MediaFormat f = ex.getTrackFormat(i);
+                          String m = f.getString(MediaFormat.KEY_MIME);
+                          long d = f.containsKey(MediaFormat.KEY_DURATION) ? f.getLong(MediaFormat.KEY_DURATION) : 0;
+                          if (d > maxDur) maxDur = d;
+                          if (m != null && m.startsWith("audio/") && found == null) {
+                              Probe p = new Probe();
+                              p.track = i;
+                              p.fmt = f;
+                              p.mime = m;
+                              p.durUs = d;
+                              if (toMp3) {
+                                      p.mode = (m.equals("audio/mpeg") && quality == 0) ? 1 : 4;
+                              int src = f.containsKey(MediaFormat.KEY_BIT_RATE) ? f.getInteger(MediaFormat.KEY_BIT_RATE) / 1000 : 0;
+                              p.mono = quality == 2;
+                              p.kbps = quality == 0 ? 320 : quality == 1 ? 128 : (src > 0 ? Math.max(24, Math.min(64, src / 8)) : 40);
+                                      p.ext = "mp3"; p.outMime = "audio/mpeg";
+                                  } else if (m.equals("audio/mp4a-latm")) {
+                                  p.mode = 0; p.ext = "m4a"; p.outMime = "audio/mp4";
+                              } else if (m.equals("audio/mpeg")) {
+                                  p.mode = 1; p.ext = "mp3"; p.outMime = "audio/mpeg";
+                              } else if (m.equals("audio/opus") && Build.VERSION.SDK_INT >= 29) {
+                                  p.mode = 2; p.ext = "ogg"; p.outMime = "audio/ogg";
+                              } else {
+                                  p.mode = 3; p.ext = "wav"; p.outMime = "audio/x-wav";
+                              }
+                              found = p;
+                          }
+                      }
+                      if (found == null) throw new Exception("This file has no audio track.");
+                      if (found.durUs == 0) found.durUs = maxDur;
+                      return found;
+                  } finally {
+                      ex.release();
+                  }
+              }
+
+              void startExtract(final Uri out) {
+                  if (probe == null || inUri == null) return;
+                  busy = true;
+                  pickBtn.setEnabled(false);
+                  bar.setVisibility(View.VISIBLE);
+                  bar.setProgress(0);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  final Probe p = probe;
+                  new Thread(() -> {
+                      PowerManager.WakeLock wl = ((PowerManager) getSystemService(Context.POWER_SERVICE))
+                              .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "baaz:extract");
+                      wl.acquire(6 * 60 * 60 * 1000L);
+                      File tmp = new File(getCacheDir(), "work." + p.ext);
+                      try {
+                          setStatus("Extracting... keep the app open.");
+                          if (p.mode == 0 || p.mode == 2) copyWithMuxer(p, tmp);
+                          else if (p.mode == 1) copyRaw(p, tmp);
+                          else decode(p, tmp, p.mode == 4);
+                          setStatus("Saving file...");
+                          try (InputStream in = new FileInputStream(tmp);
+                               OutputStream os = getContentResolver().openOutputStream(out)) {
+                              byte[] buf = new byte[1 << 20];
+                              int n;
+                              while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                              os.flush();
+                          }
+                          progress(1f);
+                          setStatus("Done! Saved " + baseName + "." + p.ext + "\n(" + (tmp.length() / 1048576) + " MB)");
+                      } catch (Throwable t) {
+                          fail(t);
+                      } finally {
+                          tmp.delete();
+                          if (wl.isHeld()) wl.release();
+                          ui.post(() -> {
+                              busy = false;
+                              pickBtn.setEnabled(true);
+                              getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                          });
+                      }
+                  }).start();
+              }
+
+              MediaExtractor open(Probe p) throws Exception {
+                  MediaExtractor ex = new MediaExtractor();
+                  ex.setDataSource(this, inUri, null);
+                  ex.selectTrack(p.track);
+                  return ex;
+              }
+
+              void copyWithMuxer(Probe p, File tmp) throws Exception {
+                  MediaExtractor ex = open(p);
+                  MediaMuxer mux = null;
+                  boolean started = false;
+                  try {
+                      mux = new MediaMuxer(tmp.getAbsolutePath(), p.mode == 2
+                              ? MediaMuxer.OutputFormat.MUXER_OUTPUT_OGG
+                              : MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+                      int t = mux.addTrack(p.fmt);
+                      mux.start();
+                      started = true;
+                      ByteBuffer buf = ByteBuffer.allocate(1 << 20);
+                      MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
+                      long lastUi = 0;
+                      while (true) {
+                          buf.clear();
+                          int n = ex.readSampleData(buf, 0);
+                          if (n < 0) break;
+                          long ts = ex.getSampleTime();
+                          if (ts >= 0) {
+                              bi.set(0, n, ts, MediaCodec.BUFFER_FLAG_KEY_FRAME);
+                              mux.writeSampleData(t, buf, bi);
+                              long now = System.currentTimeMillis();
+                              if (now - lastUi > 250 && p.durUs > 0) {
+                                  progress(Math.min(0.99f, (float) ts / p.durUs));
+                                  lastUi = now;
+                              }
+                          }
+                          ex.advance();
+                      }
+                  } finally {
+                      try { if (mux != null) { if (started) mux.stop(); mux.release(); } } catch (Throwable ignored) { }
+                      ex.release();
+                  }
+              }
+
+              void copyRaw(Probe p, File tmp) throws Exception {
+                  MediaExtractor ex = open(p);
+                  try (FileOutputStream fo = new FileOutputStream(tmp)) {
+                      ByteBuffer buf = ByteBuffer.allocate(1 << 20);
+                      byte[] arr = new byte[1 << 20];
+                      long lastUi = 0;
+                      while (true) {
+                          buf.clear();
+                          int n = ex.readSampleData(buf, 0);
+                          if (n < 0) break;
+                          buf.position(0);
+                          buf.get(arr, 0, n);
+                          fo.write(arr, 0, n);
+                          long ts = ex.getSampleTime();
+                          long now = System.currentTimeMillis();
+                          if (now - lastUi > 250 && p.durUs > 0 && ts >= 0) {
+                              progress(Math.min(0.99f, (float) ts / p.durUs));
+                              lastUi = now;
+                          }
+                          ex.advance();
+                      }
+                  } finally {
+                      ex.release();
+                  }
+              }
+
+              void decode(Probe p, File tmp, boolean mp3) throws Exception {
+                  MediaExtractor ex = open(p);
+                  MediaCodec codec = MediaCodec.createDecoderByType(p.mime);
+                  RandomAccessFile raf = mp3 ? null : new RandomAccessFile(tmp, "rw");
+                  FileOutputStream mout = mp3 ? new FileOutputStream(tmp) : null;
+                  AndroidLame lame = null;
+                  try {
+                      codec.configure(p.fmt, null, null, 0);
+                      codec.start();
+                      if (raf != null) {
+                          raf.setLength(0);
+                          raf.write(new byte[44]);
+                      }
+                      int sr = p.fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                      int ch = p.fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                      long dataLen = 0, lastUi = 0;
+                      boolean inDone = false, outDone = false;
+                      byte[] chunk = new byte[1 << 16];
+                      short[] pcm = new short[1 << 15];
+                      short[] st = new short[1 << 15];
+                      byte[] mp3buf = new byte[1 << 16];
+                      MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
+                      while (!outDone) {
+                          if (!inDone) {
+                              int ii = codec.dequeueInputBuffer(10000);
+                              if (ii >= 0) {
+                                  ByteBuffer ib = codec.getInputBuffer(ii);
+                                  int n = ex.readSampleData(ib, 0);
+                                  if (n < 0) {
+                                      codec.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                                      inDone = true;
+                                  } else {
+                                      long ts = ex.getSampleTime();
+                                      codec.queueInputBuffer(ii, 0, n, ts, 0);
+                                      ex.advance();
+                                      long now = System.currentTimeMillis();
+                                      if (now - lastUi > 250 && p.durUs > 0 && ts >= 0) {
+                                          progress(Math.min(0.99f, (float) ts / p.durUs));
+                                          lastUi = now;
+                                      }
+                                  }
+                              }
+                          }
+                          int oi = codec.dequeueOutputBuffer(bi, 10000);
+                          if (oi >= 0) {
+                              if (bi.size > 0) {
+                                  ByteBuffer ob = codec.getOutputBuffer(oi);
+                                  ob.position(bi.offset);
+                                  ob.limit(bi.offset + bi.size);
+                                  if (mp3) {
+                                      if (lame == null) {
+                                          int outSr = p.mono ? 22050 : ((sr > 48000 || sr < 8000) ? 48000 : sr);
+                                          lame = new LameBuilder()
+                                                  .setInSampleRate(sr)
+                                                  .setOutSampleRate(outSr)
+                                                  .setOutChannels((p.mono || ch == 1) ? 1 : 2)
+                                                  .setOutBitrate(p.kbps)
+                                                  .setQuality(2)
+                                                  .build();
+                                      }
+                                      ShortBuffer sb = ob.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer();
+                                      int total = sb.remaining();
+                                      if (pcm.length < total) pcm = new short[total];
+                                      sb.get(pcm, 0, total);
+                                      int frames = total / ch;
+                                      int need = (int) (1.25 * frames + 7200);
+                                      if (mp3buf.length < need) mp3buf = new byte[need];
+                                      int n;
+                                      if (p.mono || ch == 1) {
+                                          if (ch > 1) {
+                                              if (st.length < frames) st = new short[frames];
+                                              for (int f = 0; f < frames; f++) st[f] = (short) ((pcm[f * ch] + pcm[f * ch + 1]) / 2);
+                                              n = lame.encode(st, st, frames, mp3buf);
+                                          } else {
+                                              n = lame.encode(pcm, pcm, frames, mp3buf);
+                                          }
+                                      } else if (ch == 2) {
+                                          n = lame.encodeBufferInterLeaved(pcm, frames, mp3buf);
+                                      } else {
+                                          if (st.length < frames * 2) st = new short[frames * 2];
+                                          for (int f = 0; f < frames; f++) {
+                                              float c = pcm[f * ch + 2] * 0.707f;
+                                              float l = pcm[f * ch] + c, r = pcm[f * ch + 1] + c;
+                                              st[f * 2] = (short) Math.max(-32768, Math.min(32767, l));
+                                              st[f * 2 + 1] = (short) Math.max(-32768, Math.min(32767, r));
+                                          }
+                                          n = lame.encodeBufferInterLeaved(st, frames, mp3buf);
+                                      }
+                                      if (n > 0) mout.write(mp3buf, 0, n);
+                                  } else {
+                                      if (chunk.length < bi.size) chunk = new byte[bi.size];
+                                      ob.get(chunk, 0, bi.size);
+                                      raf.write(chunk, 0, bi.size);
+                                      dataLen += bi.size;
+                                      if (dataLen > 4000000000L)
+                                          throw new Exception("WAV would exceed 4 GB. Use MP3 format for this video.");
+                                  }
+                              }
+                              codec.releaseOutputBuffer(oi, false);
+                              if ((bi.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outDone = true;
+                          } else if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                              MediaFormat of = codec.getOutputFormat();
+                              sr = of.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                              ch = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                          }
+                      }
+                      if (mp3) {
+                          if (lame != null) {
+                              int n = lame.flush(mp3buf);
+                              if (n > 0) mout.write(mp3buf, 0, n);
+                          }
+                      } else {
+                          ByteBuffer h = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
+                          h.put("RIFF".getBytes()).putInt((int) (36 + dataLen)).put("WAVE".getBytes());
+                          h.put("fmt ".getBytes()).putInt(16).putShort((short) 1).putShort((short) ch)
+                                  .putInt(sr).putInt(sr * ch * 2).putShort((short) (ch * 2)).putShort((short) 16);
+                          h.put("data".getBytes()).putInt((int) dataLen);
+                          raf.seek(0);
+                          raf.write(h.array());
+                      }
+                  } finally {
+                      try { codec.stop(); } catch (Throwable ignored) { }
+                      codec.release();
+                      try { if (lame != null) lame.close(); } catch (Throwable ignored) { }
+                      if (raf != null) raf.close();
+                      if (mout != null) mout.close();
+                      ex.release();
+                  }
+              }
+
+              void progress(final float f) {
+                  ui.post(() -> {
+                      bar.setProgress((int) (f * 1000));
+                      percent.setText(String.format("%.1f%%", f * 100));
+                  });
+              }
+
+              void setStatus(final String s) {
+                  ui.post(() -> status.setText(s));
+              }
+
+              void fail(Throwable t) {
+                  setStatus("Error: " + (t.getMessage() == null ? t.toString() : t.getMessage()));
+              }
+
+              static String fmtTime(long us) {
+                  long s = us / 1000000;
+                  return String.format("%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60);
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BaazAudioExtractor-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
