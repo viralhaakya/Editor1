@@ -9,8 +9,16 @@ jobs:
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.7" }
-      - run: unzip -o VoiceSplit.zip
-      - run: curl -fL -o VoiceSplit/app/src/main/assets/model.onnx https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Inst_HQ_3.onnx
-      - run: gradle -p VoiceSplit assembleDebug
+      - name: Find project
+        run: |
+          ls -laR . | grep -v .git | head -n 40
+          find . -iname '*.zip' -exec unzip -o {} \;
+          S=$(find . -name settings.gradle.kts | head -n1)
+          if [ -z "$S" ]; then echo "PROJECT NOT FOUND: VoiceSplit.zip upload karein"; exit 1; fi
+          D=$(dirname "$S")
+          echo "DIR=$D" >> $GITHUB_ENV
+          mkdir -p $D/app/src/main/assets
+          curl -fL -o $D/app/src/main/assets/model.onnx https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Inst_HQ_3.onnx
+      - run: gradle -p "$DIR" assembleDebug
       - uses: actions/upload-artifact@v4
-        with: { name: VoiceSplit-apk, path: VoiceSplit/app/build/outputs/apk/debug/app-debug.apk }
+        with: { name: VoiceSplit-apk, path: "**/app-debug.apk" }
