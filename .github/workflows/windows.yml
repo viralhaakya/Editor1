@@ -9,7 +9,7 @@ jobs:
         with: { python-version: "3.11" }
       - name: Unzip project
         shell: bash
-        run: unzip -o VoiceSplitDesktop.zip
+        run: 7z x -y VoiceSplitDesktop.zip
       - name: Install and build
         shell: bash
         run: |
