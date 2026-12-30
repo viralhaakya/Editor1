@@ -1,0 +1,338 @@
+name: Build Video Trimmer APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/sandhu/trimmer
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          echo "android.useAndroidX=true" > gradle.properties
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.sandhu.trimmer'
+            compileSdk 34
+            defaultConfig { applicationId 'com.sandhu.trimmer'; minSdk 24; targetSdk 34; versionCode 2; versionName '1.1' }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          dependencies {
+            implementation 'com.google.android.material:material:1.12.0'
+            implementation 'androidx.media3:media3-exoplayer:1.4.1'
+            implementation 'androidx.media3:media3-ui:1.4.1'
+            implementation 'androidx.media3:media3-transformer:1.4.1'
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.WAKE_LOCK"/>
+            <application android:label="Video Trimmer" android:theme="@style/Theme.MaterialComponents.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:configChanges="orientation|screenSize|screenLayout|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".TrimService" android:exported="false" android:foregroundServiceType="dataSync"/>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/sandhu/trimmer/MainActivity.java <<'EOF'
+          package com.sandhu.trimmer;
+
+          import android.content.Intent;
+          import android.media.MediaMetadataRetriever;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.widget.*;
+          import androidx.appcompat.app.AppCompatActivity;
+          import androidx.media3.common.MediaItem;
+          import androidx.media3.exoplayer.ExoPlayer;
+          import androidx.media3.ui.PlayerView;
+          import com.google.android.material.slider.RangeSlider;
+          import java.util.Locale;
+
+          public class MainActivity extends AppCompatActivity {
+            private ExoPlayer player;
+            private RangeSlider slider;
+            private TextView info;
+            private Button pick, export;
+            private Uri input;
+            private ProgressBar bar;
+            private boolean wasRunning;
+            private final Handler handler = new Handler(Looper.getMainLooper());
+            private final Runnable tick = new Runnable() {
+              public void run() {
+                if (TrimService.running || wasRunning) {
+                  wasRunning = TrimService.running;
+                  busy(wasRunning);
+                  info.setText(TrimService.status);
+                  bar.setProgress(TrimService.percent);
+                  bar.setVisibility(wasRunning ? View.VISIBLE : View.GONE);
+                }
+                handler.postDelayed(this, 500);
+              }
+            };
+
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              LinearLayout root = new LinearLayout(this);
+              root.setOrientation(LinearLayout.VERTICAL);
+              root.setPadding(32, 32, 32, 32);
+              player = new ExoPlayer.Builder(this).build();
+              PlayerView view = new PlayerView(this);
+              view.setPlayer(player);
+              root.addView(view, new LinearLayout.LayoutParams(-1, 0, 1));
+              info = new TextView(this);
+              info.setText("Select a video first");
+              info.setTextSize(16);
+              info.setGravity(17);
+              root.addView(info);
+              bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+              bar.setVisibility(View.GONE);
+              root.addView(bar);
+              if (Build.VERSION.SDK_INT >= 33)
+                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 3);
+              slider = new RangeSlider(this);
+              slider.setLabelFormatter(v -> time(v));
+              slider.setVisibility(View.INVISIBLE);
+              slider.addOnChangeListener((s, value, fromUser) -> {
+                if (!fromUser) return;
+                player.pause();
+                player.seekTo((long) (value * 1000));
+                show(s.getActiveThumbIndex() == 0 ? "Start: " : "End: ", value);
+              });
+              root.addView(slider);
+              pick = new Button(this);
+              pick.setText("Select video");
+              pick.setOnClickListener(v -> startActivityForResult(
+                  new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("video/*"), 1));
+              root.addView(pick);
+              export = new Button(this);
+              export.setText("Export");
+              export.setEnabled(false);
+              export.setOnClickListener(v -> {
+                player.pause();
+                startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE).setType("video/mp4")
+                    .putExtra(Intent.EXTRA_TITLE, "trim_" + System.currentTimeMillis() + ".mp4"), 2);
+              });
+              root.addView(export);
+              setContentView(root);
+            }
+
+            private String time(float s) {
+              int t = (int) s;
+              return String.format(Locale.US, "%02d:%02d.%d", t / 60, t % 60, (int) ((s - t) * 10));
+            }
+
+            private void show(String which, float v) {
+              float[] r = {slider.getValues().get(0), slider.getValues().get(1)};
+              info.setText(which + time(v) + "   |   Length: " + time(r[1] - r[0]));
+            }
+
+            @Override protected void onActivityResult(int req, int res, Intent data) {
+              super.onActivityResult(req, res, data);
+              if (res != RESULT_OK || data == null || data.getData() == null) return;
+              Uri uri = data.getData();
+              try {
+                getContentResolver().takePersistableUriPermission(uri, req == 1
+                    ? Intent.FLAG_GRANT_READ_URI_PERMISSION : Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+              } catch (SecurityException ignored) { }
+              if (req == 1) load(uri); else trim(uri);
+            }
+
+            private void load(Uri uri) {
+              float seconds;
+              try {
+                MediaMetadataRetriever m = new MediaMetadataRetriever();
+                m.setDataSource(this, uri);
+                seconds = Long.parseLong(m.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)) / 1000f;
+                m.release();
+              } catch (Exception e) {
+                info.setText("Could not open this video");
+                return;
+              }
+              input = uri;
+              slider.setValueFrom(0);
+              slider.setValueTo(Math.max(seconds, 0.1f));
+              slider.setValues(0f, slider.getValueTo());
+              slider.setVisibility(View.VISIBLE);
+              player.setMediaItem(MediaItem.fromUri(uri));
+              player.prepare();
+              export.setEnabled(true);
+              show("Start: ", 0);
+            }
+
+            private void busy(boolean on) {
+              pick.setEnabled(!on);
+              export.setEnabled(!on && input != null);
+              slider.setEnabled(!on);
+              if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+
+            private void trim(Uri output) {
+              long start = (long) (slider.getValues().get(0) * 1000);
+              long end = (long) (slider.getValues().get(1) * 1000);
+              if (input == null || end - start < 100) { info.setText("Select a longer part"); return; }
+              TrimService.running = true;
+              TrimService.percent = 0;
+              TrimService.status = "Starting…";
+              wasRunning = true;
+              busy(true);
+              startForegroundService(new Intent(this, TrimService.class)
+                  .putExtra("in", input).putExtra("out", output)
+                  .putExtra("start", start).putExtra("end", end));
+            }
+
+            @Override protected void onStart() { super.onStart(); handler.post(tick); }
+            @Override protected void onStop() { super.onStop(); player.pause(); handler.removeCallbacks(tick); }
+            @Override protected void onDestroy() {
+              player.release();
+              super.onDestroy();
+            }
+          }
+          EOF
+          cat > app/src/main/java/com/sandhu/trimmer/TrimService.java <<'EOF'
+          package com.sandhu.trimmer;
+
+          import android.app.*;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.*;
+          import androidx.media3.common.MediaItem;
+          import androidx.media3.transformer.*;
+          import java.io.*;
+          import java.util.Locale;
+
+          public class TrimService extends Service {
+            static volatile boolean running;
+            static volatile int percent;
+            static volatile String status = "";
+
+            private final Handler handler = new Handler(Looper.getMainLooper());
+            private Transformer transformer;
+            private PowerManager.WakeLock lock;
+            private long began;
+
+            private final Runnable tick = new Runnable() {
+              public void run() {
+                ProgressHolder h = new ProgressHolder();
+                if (transformer.getProgress(h) == Transformer.PROGRESS_STATE_AVAILABLE) {
+                  percent = h.progress;
+                  long passed = SystemClock.elapsedRealtime() - began;
+                  String left = percent > 0 ? clock(passed * (100 - percent) / percent) : "calculating…";
+                  status = "Processing " + percent + "%\nElapsed " + clock(passed) + "  |  Remaining ~" + left;
+                  getSystemService(NotificationManager.class).notify(1, note(true));
+                }
+                handler.postDelayed(this, 1000);
+              }
+            };
+
+            private static String clock(long ms) {
+              return String.format(Locale.US, "%02d:%02d", ms / 60000, ms / 1000 % 60);
+            }
+
+            private Notification note(boolean ongoing) {
+              Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                  ? new Notification.Builder(this, "trim") : new Notification.Builder(this);
+              b.setSmallIcon(android.R.drawable.stat_sys_upload)
+                  .setContentTitle("Video Trimmer")
+                  .setContentText(status.replace('\n', ' '))
+                  .setStyle(new Notification.BigTextStyle().bigText(status))
+                  .setOnlyAlertOnce(true)
+                  .setOngoing(ongoing)
+                  .setContentIntent(PendingIntent.getActivity(this, 0,
+                      new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                      PendingIntent.FLAG_IMMUTABLE));
+              if (ongoing) b.setProgress(100, percent, false);
+              return b.build();
+            }
+
+            @Override public IBinder onBind(Intent i) { return null; }
+
+            @Override public int onStartCommand(Intent i, int flags, int id) {
+              if (i == null) { stopSelf(); return START_NOT_STICKY; }
+              if (Build.VERSION.SDK_INT >= 26)
+                getSystemService(NotificationManager.class).createNotificationChannel(
+                    new NotificationChannel("trim", "Export", NotificationManager.IMPORTANCE_LOW));
+              startForeground(1, note(true));
+              lock = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "trimmer:export");
+              lock.acquire(60 * 60 * 1000L);
+
+              Uri input = i.getParcelableExtra("in");
+              Uri output = i.getParcelableExtra("out");
+              File temp = new File(getCacheDir(), "trim.mp4");
+              temp.delete();
+              MediaItem item = new MediaItem.Builder().setUri(input)
+                  .setClippingConfiguration(new MediaItem.ClippingConfiguration.Builder()
+                      .setStartPositionMs(i.getLongExtra("start", 0))
+                      .setEndPositionMs(i.getLongExtra("end", 0)).build()).build();
+              transformer = new Transformer.Builder(this).addListener(new Transformer.Listener() {
+                @Override public void onCompleted(Composition c, ExportResult r) { save(temp, output); }
+                @Override public void onError(Composition c, ExportResult r, ExportException e) {
+                  finish("Export failed: " + e.getErrorCodeName());
+                }
+              }).build();
+              began = SystemClock.elapsedRealtime();
+              transformer.start(item, temp.getAbsolutePath());
+              handler.post(tick);
+              return START_NOT_STICKY;
+            }
+
+            private void save(File temp, Uri output) {
+              handler.removeCallbacks(tick);
+              percent = 100;
+              status = "Saving file…";
+              new Thread(() -> {
+                String msg = "Video saved ✓  Time taken " + clock(SystemClock.elapsedRealtime() - began);
+                try (InputStream in = new FileInputStream(temp);
+                     OutputStream out = getContentResolver().openOutputStream(output)) {
+                  byte[] buf = new byte[1 << 16];
+                  int n;
+                  while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                } catch (Exception e) {
+                  msg = "Save failed: " + e.getMessage();
+                }
+                temp.delete();
+                String result = msg;
+                handler.post(() -> finish(result));
+              }).start();
+            }
+
+            private void finish(String message) {
+              handler.removeCallbacks(tick);
+              status = message;
+              running = false;
+              if (lock.isHeld()) lock.release();
+              stopForeground(true);
+              getSystemService(NotificationManager.class).notify(2, note(false));
+              stopSelf();
+            }
+          }
+          EOF
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VideoTrimmer-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
